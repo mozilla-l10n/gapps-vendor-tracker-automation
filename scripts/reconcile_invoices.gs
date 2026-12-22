@@ -19,9 +19,10 @@
  *   tickets, verifying matching ones, flagging (not changing) any
  *   that disagree. $0 bundle rows get a note pointing at the row
  *   that carries the amount. Matches made from word overlap alone
- *   (no # number, no full name match, no amount agreement) are
- *   never pre-ticked. On months already filled by hand, the same run
- *   verifies PDF ↔ sheet ↔ Jira and surfaces mismatches.
+ *   (no # number, no full name match, no amount agreement) or from
+ *   a duplicate amount are never pre-ticked. On months already
+ *   filled by hand, the same run verifies PDF ↔ sheet ↔ Jira and
+ *   surfaces mismatches.
  *
  * Setup (once, in addition to the sync script's setup):
  *   Left sidebar → Services (+) → "Drive API" → version v2 → Add.
@@ -109,10 +110,14 @@ function reconcileInvoices() {
     // save after every file, so a timeout mid-run loses nothing
     cacheFile = saveCache_(monthFolder, cacheFile, cacheName, cache);
   }
-  if (!invoices.length) {
-    ui.alert(failed.length
-      ? 'Google\'s conversion limit blocked all ' + failed.length + ' PDF(s). Run again later — progress is kept between runs.'
-      : 'No OC-*.pdf files found in ' + monthFolder.getName() + '.');
+  // stop only when the folder has no invoice PDFs at all (and clear the old
+  // report, so it can't be applied by mistake); if every PDF was blocked by
+  // Google's limit, carry on so the report tab is still rewritten (NOT READ
+  // rows only) and no stale report from an earlier run stays live
+  if (!invoices.length && !failed.length) {
+    var oldRep = SpreadsheetApp.getActive().getSheetByName(RCONFIG.REPORT_SHEET);
+    if (oldRep) oldRep.clear();   // don't leave an earlier month's report live
+    ui.alert('No OC-*.pdf files found in ' + monthFolder.getName() + '.');
     return;
   }
   invoices.sort(function (a, b) { return a.oc < b.oc ? -1 : 1; });
@@ -147,12 +152,32 @@ function reconcileInvoices() {
     var allFilled = hits.length && hits.every(function (h) { return h.inv !== '' && h.inv !== null; });
     var weak = hits.some(function (h) { return h.weak; });
     var status, check;
-    if (!hits.length)                    { status = 'NO MATCH — review';        check = false; }
-    else if (allFilled && Math.abs(sum - v.total) < 0.01) { status = 'VERIFIED (already filled, amounts agree)'; check = true; }
-    else if (allFilled)                  { status = 'MISMATCH: tracker has ' + sum.toFixed(2); check = false; }
-    else if (sum > v.total + 0.01)       { status = 'MISMATCH: filled rows already exceed invoice (' + sum.toFixed(2) + ')'; check = false; }
-    else if (weak)                       { status = 'FILL (words-only match — check the row)'; check = false; }
-    else                                 { status = 'FILL (tracker empty)';     check = true; }
+    if (!hits.length) {
+      status = 'NO MATCH — review';
+      check = false;
+    } else if (allFilled && Math.abs(sum - v.total) < 0.01) {
+      if (weak) {
+        // amounts agree, but the row(s) were picked by a duplicate amount or a
+        // words-only match: a person must confirm it is the right row
+        status = 'REVIEW (amounts agree — check the row)';
+        check = false;
+      } else {
+        status = 'VERIFIED (already filled, amounts agree)';
+        check = true;
+      }
+    } else if (allFilled) {
+      status = 'MISMATCH: tracker has ' + sum.toFixed(2);
+      check = false;
+    } else if (sum > v.total + 0.01) {
+      status = 'MISMATCH: filled rows already exceed invoice (' + sum.toFixed(2) + ')';
+      check = false;
+    } else if (weak) {
+      status = 'FILL (words-only match — check the row)';
+      check = false;
+    } else {
+      status = 'FILL (tracker empty)';
+      check = true;
+    }
     hits.forEach(function (h) { h.used = true; });
     report.push([check, v.oc, v.total, v.subject.slice(0, 90),
                  hits.map(function (h) { return h.row; }).join(', '),
@@ -160,8 +185,10 @@ function reconcileInvoices() {
                  status,
                  hits.map(function (h) { return h.jira || 'automation'; }).join(', ')]);
   });
-  var leftovers = rows.filter(function (r) { return !r.used && r.monthSet; })
-                      .map(function (r) { return r.name.slice(0, 60); });
+  // with no invoice read, every row would look "not covered", so skip the list
+  var leftovers = !invoices.length ? [] :
+      rows.filter(function (r) { return !r.used && r.monthSet; })
+          .map(function (r) { return r.name.slice(0, 60); });
 
   // PDFs blocked by Google's limit appear in the report too, never ticked
   failed.sort().forEach(function (n) {
@@ -348,7 +375,7 @@ function matchInvoice_(v, rows) {
              confident: hashNamed || (rt.length > 0 && n === rt.length) };
   }).filter(function (x) { return x.score >= 2 && x.frac >= 0.5 && x.hashOk; })
     .sort(function (a, b) { return b.score - a.score; });
-  if (!scored.length && exact.length > 1) { exact[0].weak = true; return [exact[0]]; } // amount tie: human reviews
+  if (!scored.length && exact.length > 1) { exact[0].weak = true; return [exact[0]]; } // duplicate amount: human reviews
   if (!scored.length) return [];
   scored[0].r.weak = !scored[0].confident;
   var hits = [scored[0].r];
