@@ -3,8 +3,8 @@
  *
  * What it does: pulls open + recently created intake tickets into the
  *   AllJobs tab. Creates rows for new Mother Tongue tickets (name,
- *   CC, locales, dates, status "Pending", Jira link, PM). For
- *   tickets already tracked, updates the Jira-owned fields when the
+ *   CC, locales, dates as YYYY-MM-DD, status "Pending", Jira link, PM).
+ *   For tickets already tracked, updates the Jira-owned fields when the
  *   ticket changed: deadline, target locales, Mozilla PM, CC.
  *   Every change is listed in the end-of-run popup as old → new;
  *   nothing changes silently. Never touches sheet-owned fields:
@@ -38,6 +38,7 @@ var CONFIG = {
     NOTE: 14,       // N NOTE
     PM: 15          // O Mozilla PM
   },
+  DATE_FORMAT: 'yyyy-mm-dd',            // how date cells are displayed
   HTP_COMPONENT: /^Legal/i,             // components matching this = HTP vendor
   NEW_STATUS: 'Pending',                // must be a value from the Status dropdown
   AUTONOTE: 'Auto-created from Jira — fill word count and estimate'
@@ -116,6 +117,7 @@ function syncFromJira() {
     var newDisp = String(displayNew).trim();
     if (oldDisp === newDisp || newDisp === '') return;   // equal, or Jira empty → leave sheet alone
     if (forceText) cell.setNumberFormat('@');
+    if (newVal instanceof Date) cell.setNumberFormat(CONFIG.DATE_FORMAT);
     cell.setValue(newVal);
     updated.push(key + ' — ' + label + ': ' + (oldDisp === '' ? '(empty)' : oldDisp) + ' → ' + newDisp);
   }
@@ -159,7 +161,9 @@ function syncFromJira() {
     if (doneNoWork) { skipped.push(key + ' (closed, no tracker row)'); return; }
 
     var name = (jiraName || f.summary || key).toString().trim();
-    var createdDate = f.created ? new Date(f.created) : new Date();
+    // keep the day only (in the sheet's time zone), so no hidden time is stored
+    var createdDay = Utilities.formatDate(f.created ? new Date(f.created) : new Date(), tz, 'yyyy-MM-dd');
+    var createdDate = Utilities.parseDate(createdDay, tz, 'yyyy-MM-dd');
 
     lastRow++;
     var row = lastRow;
@@ -168,8 +172,8 @@ function syncFromJira() {
     sheet.getRange(row, CONFIG.COL.NAME).setValue(name);
     sheet.getRange(row, CONFIG.COL.CC).setValue(cc);
     if (locales) sheet.getRange(row, CONFIG.COL.LOCALE).setValue(locales);
-    sheet.getRange(row, CONFIG.COL.INITIATED).setValue(createdDate);
-    if (due) sheet.getRange(row, CONFIG.COL.DEADLINE).setValue(due);
+    sheet.getRange(row, CONFIG.COL.INITIATED).setNumberFormat(CONFIG.DATE_FORMAT).setValue(createdDate);
+    if (due) sheet.getRange(row, CONFIG.COL.DEADLINE).setNumberFormat(CONFIG.DATE_FORMAT).setValue(due);
     sheet.getRange(row, CONFIG.COL.STATUS).setValue(CONFIG.NEW_STATUS);
     sheet.getRange(row, CONFIG.COL.JIRA).setFormula(
       '=HYPERLINK("' + JIRA_BASE + '/browse/' + key + '","' + key + '")');
