@@ -1,0 +1,484 @@
+/**
+ * Vendor Tracker — Sync from Smartling   (file: sync_from_smartling)
+ *
+ * What it does: reads the Smartling jobs created in the last DAYS_BACK
+ *   days from every project in the account and keeps AllJobs in step.
+ *
+ *   Row name = the Smartling job name, or the part before " | " when the
+ *   name has one. Jobs sharing a row name form a BUNDLE: one row, several
+ *   jobs. Example: "CC25000 Firefox.com CMS - Fx Enterprise Re-Review | Trust
+ *   Center #129" and "... Re-Review | Contact Page2 #128" → one row named
+ *   "CC25000 Firefox.com CMS - Fx Enterprise Re-Review".
+ *
+ *   A row is "linked" once its Smartling ID ("<projectId>:<jobUid>") is in
+ *   the "Smartling job" column; a bundle row holds several IDs separated
+ *   by commas. Rows without an ID are never touched.
+ *
+ *   - Linked single-job rows: EMPTY cells are filled — Weighted Words,
+ *     Estimate, Job Initiated, Deadlines — from the job's newest completed
+ *     cost estimate, and CMS rows follow the Smartling job name
+ *     (renamed there → renamed here, shown as old → new). Bundle rows are
+ *     recognised but never filled or renamed.
+ *   - New jobs from CMS projects (SMARTLING_CMS_PROJECTS; no Jira ticket):
+ *     a new row once the vendor has words in the job. A new bundle becomes
+ *     one row with words and estimate summed, locales merged, earliest
+ *     start and latest deadline.
+ *   - New jobs whose row name matches exactly one existing row: linked to
+ *     it, then filled. A bundle member joining an existing row adds its ID
+ *     and touches nothing else.
+ *   - Anything ambiguous (several rows with that name, same name on two
+ *     non-bundle jobs, a Jira-ticket job with no row) is listed under
+ *     PLEASE CHECK with the IDs to paste by hand.
+ *   Jobs without vendor words (auto-completed on 100% matches, or not yet
+ *   authorized) are not tracked, unless their name carries the bundle
+ *   separator: that is a person's decision, so they join their bundle row
+ *   regardless. Filled cells are never overwritten;
+ *   status, rate, invoiced and notes are never touched.
+ *   Every change is appended to the "Sync log" tab and shown in the popup.
+ *   Preview mode (menu: "Preview sync") reads everything and
+ *   writes nothing.
+ *
+ * Deployment values (account UID, CMS projects, locale map) live in
+ * config.gs — see config.dist.gs. Credentials live in Script properties
+ * (SMARTLING_USER_ID, SMARTLING_SECRET), never in code.
+ */
+
+var SCONFIG = {
+  SHEET_NAME: 'AllJobs',
+  LOG_SHEET: 'Sync log',
+  LOG_HIDDEN: false,             // true hides the log tab (View → Hidden sheets to open it)
+  UID_HEADER: 'Smartling job',   // column located by header; created after the last header if missing
+  COL: { NAME: 1, CC: 2, TYPE: 3, LOCALE: 4, TONE: 5, WORDS: 6, EST: 7, RATE: 8,
+         INITIATED: 9, DEADLINE: 10, STATUS: 11, JIRA: 13, NOTE: 14, PM: 15, VENDOR: 18 },
+  BUNDLE_SEPARATOR: '|',            // "<row name> | <page>" in a Smartling job name
+  DAYS_BACK: 30,
+  MAX_JOBS_PER_PROJECT: 500,
+  VENDOR_AGENCY: 'Mother Tongue',   // agencyName in Smartling's word-count report
+  VENDOR_NAME: 'Mother Tongue',     // value for the Vendor column on new rows
+  NEW_STATUS: 'Pending',
+  JIRA_PLACEHOLDER: 'automation',   // Jira Issue cell for rows without a ticket
+  AUTONOTE: 'Auto-created from Smartling',
+  DATE_FORMAT: 'yyyy-mm-dd',
+  API: 'https://api.smartling.com',
+  JOB_URL: 'https://dashboard.smartling.com/app/projects/{project}/account-jobs/{id}'
+};
+
+/* ============================ ENTRY POINTS ============================ */
+
+// One click: Jira first (creates ticket rows), then Smartling. One popup.
+function syncAll() {
+  var ui = SpreadsheetApp.getUi();
+  var jiraMsg, smMsg;
+  try { jiraMsg = syncFromJira(); } catch (e) { jiraMsg = 'The Jira sync failed: ' + e.message; }
+  try { smMsg = syncFromSmartling(false); } catch (e) { smMsg = 'The Smartling sync failed: ' + e.message; }
+  ui.alert('Sync done', 'JIRA\n' + jiraMsg + '\n\n' + smMsg, ui.ButtonSet.OK);
+}
+
+// Reads Smartling and the sheet, writes nothing, shows what a real run would do.
+function previewSmartling() {
+  var ui = SpreadsheetApp.getUi();
+  var msg;
+  try { msg = syncFromSmartling(true); } catch (e) { msg = 'The Smartling sync failed: ' + e.message; }
+  ui.alert('Smartling preview — nothing was written', msg, ui.ButtonSet.OK);
+}
+
+/* ============================ SYNC ============================ */
+
+function syncFromSmartling(dryRun) {
+  dryRun = !!dryRun;
+  var ss = SpreadsheetApp.getActive();
+  var sheet = ss.getSheetByName(SCONFIG.SHEET_NAME);
+  if (!sheet) return 'Sheet "' + SCONFIG.SHEET_NAME + '" not found.';
+  var api = smartlingApi_();
+  if (typeof api === 'string') return api;   // setup problem, explained
+
+  var ctx = {
+    sheet: sheet, tz: ss.getSpreadsheetTimeZone(), api: api, dryRun: dryRun,
+    uidCol: uidColumn_(sheet, dryRun),
+    lastRow: lastDataRow_(sheet),
+    byUid: {},        // id -> row
+    nameRows: {},     // normalized row name -> [rows]
+    rowKeys: {},      // row -> [ids] (rows that already have Smartling ids)
+    out: { added: [], filled: [], renamed: [], matched: [], bundled: [], check: [], skipped: [], notes: [] },
+    log: []
+  };
+  if (!ctx.uidCol) ctx.out.notes.push('The column "' + SCONFIG.UID_HEADER + '" does not exist yet. A real run adds it after the last column.');
+
+  // --- index the sheet ---
+  var n = Math.max(ctx.lastRow - 1, 0);
+  if (n) {
+    var names = sheet.getRange(2, SCONFIG.COL.NAME, n).getDisplayValues();
+    var uids = ctx.uidCol ? sheet.getRange(2, ctx.uidCol, n).getDisplayValues() : null;
+    for (var i = 0; i < n; i++) {
+      var row = i + 2;
+      var keys = uids ? String(uids[i][0]).split(/[\s,;]+/).filter(Boolean) : [];
+      if (keys.length) {
+        ctx.rowKeys[row] = keys;
+        keys.forEach(function (u) { if (!ctx.byUid[u]) ctx.byUid[u] = row; });
+      }
+      var k = normName_(names[i][0]);
+      if (k) (ctx.nameRows[k] = ctx.nameRows[k] || []).push(row);
+    }
+  }
+
+  // --- read Smartling: known jobs are handled at once, new ones grouped by row name ---
+  var cutoff = Date.now() - SCONFIG.DAYS_BACK * 86400000;
+  var projects = api.get('/accounts-api/v2/accounts/' + SMARTLING_ACCOUNT_UID + '/projects');
+  if (!projects) return 'Could not read the list of Smartling projects (' + api.lastError + ').';
+  var checked = 0, groups = {};
+  projects.items.forEach(function (p) {
+    if (p.archived) return;
+    var cms = SMARTLING_CMS_PROJECTS[p.projectId] || null;
+    var vendorWords = vendorWordsByJob_(api, p.projectId, cutoff);
+    recentJobs_(api, p.projectId, cutoff).forEach(function (job) {
+      checked++;
+      var st = String(job.jobStatus || '');
+      if (st === 'CANCELLED' || st === 'DELETED') return;
+      var m = { p: p, cms: cms, job: job, key: p.projectId + ':' + job.translationJobUid,
+                rowName: rowNameOf_(job.jobName), isBundle: isBundleName_(job.jobName) };
+      var known = ctx.byUid[m.key];
+      if (known) { knownRow_(ctx, m, known); return; }
+      var hasWork = st === 'IN_PROGRESS' || (vendorWords[job.translationJobUid] || 0) > 0;
+      if (!m.isBundle && !hasWork) {   // completed with nothing for the vendor, or not yet authorized
+        ctx.out.skipped.push(job.jobName);
+        return;
+      }
+      var gk = normName_(m.rowName);
+      var g = groups[gk] || (groups[gk] = { name: m.rowName, members: [] });
+      g.members.push(m);
+    });
+  });
+  Object.keys(groups).sort().forEach(function (gk) { newGroup_(ctx, groups[gk]); });
+
+  if (!dryRun && ctx.log.length) appendSyncLog_(ss, 'smartling', ctx.log);
+  return report_(ctx, checked);
+}
+
+// A job whose id is already in the sheet: fill empties and mirror the name,
+// unless the row is a bundle (several ids), which is left alone.
+function knownRow_(ctx, m, row) {
+  if ((ctx.rowKeys[row] || []).length > 1) return;
+  var C = SCONFIG.COL;
+  var needs = [C.WORDS, C.EST, C.INITIATED, C.DEADLINE].some(function (c) { return isEmpty_(ctx.sheet, row, c); });
+  if (needs) fillSingle_(ctx, row, m, latestEstimate_(ctx.api, m.p.projectId, m.job.translationJobUid));
+  if (m.cms) {   // CMS rows follow the Smartling name; Jira rows follow Jira
+    var cur = String(ctx.sheet.getRange(row, C.NAME).getDisplayValue()).trim();
+    if (cur !== m.rowName) {
+      write_(ctx, row, C.NAME, m.rowName, m.job.jobName, 'name: "' + cur + '" → "' + m.rowName + '"', 'rename');
+      ctx.out.renamed.push('"' + cur + '" → "' + m.rowName + '" (row ' + row + ')');
+    }
+  }
+}
+
+// New job(s) sharing one row name.
+function newGroup_(ctx, g) {
+  var rows = ctx.nameRows[normName_(g.name)] || [];
+  var isBundle = g.members.some(function (m) { return m.isBundle; });
+  var cms = g.members[0].cms;
+  var keys = g.members.map(function (m) { return m.key; });
+  var q = '"' + g.name + '"';
+
+  // several non-bundle jobs with the same name: not for a script to decide
+  if (!isBundle && g.members.length > 1) {
+    ctx.out.check.push(q + ': ' + g.members.length + ' separate Smartling jobs have exactly this name. ' +
+      'Either add their rows by hand, or make them one bundle by renaming them "' + g.name + ' ' + SCONFIG.BUNDLE_SEPARATOR +
+      ' <page>" in Smartling. Their IDs: ' + keys.join(', '));
+    return;
+  }
+
+  // joining an existing row
+  if (rows.length === 1) {
+    var row = rows[0];
+    var existing = ctx.rowKeys[row] || [];
+    if (existing.length && !isBundle) {   // same name as a row that already belongs to another job
+      ctx.out.check.push(q + ': the row with this name already belongs to another Smartling job (row ' + row + '). ' +
+        'If this is a second job for the same row, make it a bundle by renaming both jobs "' + g.name + ' ' +
+        SCONFIG.BUNDLE_SEPARATOR + ' <page>" in Smartling. ID of the new job: ' + keys[0]);
+      return;
+    }
+    var allKeys = existing.concat(keys);
+    ctx.log.push(['link', g.name, 'row ' + row + ' — ' + (existing.length ? 'added to bundle' : 'matched')]);
+    writeKeys_(ctx, row, allKeys);
+    ctx.rowKeys[row] = allKeys;
+    keys.forEach(function (k) { ctx.byUid[k] = row; });
+    if (isBundle || existing.length) {
+      ctx.out.bundled.push(q + ': ' + g.members.length + ' Smartling job' + (g.members.length > 1 ? 's' : '') +
+        ' added to this row. Values unchanged. (row ' + row + ')');
+      ctx.log.push(['bundle', g.name, 'row ' + row + ' — ' + g.members.map(function (m) { return pageOf_(m.job.jobName); }).join(', ')]);
+    } else {
+      ctx.out.matched.push(q + ' (row ' + row + ')');
+      var m = g.members[0];
+      fillSingle_(ctx, row, m, latestEstimate_(ctx.api, m.p.projectId, m.job.translationJobUid));
+    }
+    return;
+  }
+  if (rows.length > 1) {
+    ctx.out.check.push(q + ': ' + rows.length + ' rows have this name (rows ' + rows.join(', ') + '). ' +
+      'Copy this ID into the "' + SCONFIG.UID_HEADER + '" cell of the right one: ' + keys.join(','));
+    return;
+  }
+
+  // no row yet
+  if (!cms) {
+    ctx.out.check.push(q + ': no row in the sheet has this name. If the row exists under another name, ' +
+      'copy this ID into its "' + SCONFIG.UID_HEADER + '" cell: ' + keys.join(','));
+    return;
+  }
+  var spec = bundleSpec_(ctx, g);
+  var newRow = createRow_(ctx, cms, spec);
+  if (!newRow) return;   // preview
+  if (spec.est) {
+    if (spec.est.words != null) write_(ctx, newRow, SCONFIG.COL.WORDS, spec.est.words, g.name, 'weighted words ' + spec.est.words, 'fill');
+    if (spec.est.price != null) write_(ctx, newRow, SCONFIG.COL.EST, spec.est.price, g.name, 'estimate ' + money_(spec.est), 'fill');
+  }
+  if (spec.created) write_(ctx, newRow, SCONFIG.COL.INITIATED, day_(ctx, spec.created), g.name, 'job initiated ' + dayText_(ctx, spec.created), 'fill');
+  if (spec.due)     write_(ctx, newRow, SCONFIG.COL.DEADLINE,  day_(ctx, spec.due),     g.name, 'deadline ' + dayText_(ctx, spec.due), 'fill');
+}
+
+// Sums a group's estimates and merges its dates and locales.
+function bundleSpec_(ctx, g) {
+  var words = 0, price = 0, haveWords = true, havePrice = true, created = null, due = null, locs = {};
+  g.members.forEach(function (m) {
+    var e = latestEstimate_(ctx.api, m.p.projectId, m.job.translationJobUid);
+    if (e && e.words != null) words += e.words; else haveWords = false;
+    if (e && e.price != null) price += e.price; else havePrice = false;
+    if (m.job.createdDate && (!created || m.job.createdDate < created)) created = m.job.createdDate;
+    if (m.job.dueDate && (!due || m.job.dueDate > due)) due = m.job.dueDate;
+    (m.job.targetLocaleIds || []).forEach(function (l) { locs[l] = true; });
+  });
+  return {
+    name: g.name, keys: g.members.map(function (m) { return m.key; }),
+    locales: Object.keys(locs).sort(), created: created, due: due,
+    est: (haveWords && words > 0) || (havePrice && price > 0)
+      ? { words: (haveWords && words > 0) ? words : null, price: (havePrice && price > 0) ? Math.round(price * 100) / 100 : null }
+      : null,
+    count: g.members.length
+  };
+}
+
+// New row for a CMS job or bundle. Returns the row number, or null in preview.
+function createRow_(ctx, cms, spec) {
+  var C = SCONFIG.COL, S = SCONFIG;
+  var what = spec.est
+    ? (spec.est.words != null ? num_(spec.est.words) + ' words, ' : '') + money_(spec.est)
+    : 'no estimate in Smartling yet';
+  var line = spec.name + (spec.count > 1 ? ' (bundle of ' + spec.count + ' jobs)' : '') + ' — ' + what;
+  ctx.out.added.push(line);
+  ctx.log.push(['add', spec.name, line]);
+  if (ctx.dryRun) return null;
+
+  ctx.lastRow++;
+  var row = ctx.lastRow, sh = ctx.sheet;
+  sh.getRange(row, C.CC).setNumberFormat('@').setValue(cms.cc || '');
+  sh.getRange(row, C.NAME).setValue(spec.name);
+  if (cms.contentType) sh.getRange(row, C.TYPE).setValue(cms.contentType);
+  sh.getRange(row, C.LOCALE).setValue(locales_(spec.locales));
+  if (cms.tone) sh.getRange(row, C.TONE).setValue(cms.tone);
+  if (cms.rate) sh.getRange(row, C.RATE).setValue(cms.rate);
+  sh.getRange(row, C.STATUS).setValue(S.NEW_STATUS);
+  sh.getRange(row, C.JIRA).setValue(S.JIRA_PLACEHOLDER);
+  sh.getRange(row, C.NOTE).setValue(S.AUTONOTE);
+  if (cms.pm) sh.getRange(row, C.PM).setValue(cms.pm);
+  sh.getRange(row, C.VENDOR).setValue(S.VENDOR_NAME);
+  writeKeys_(ctx, row, spec.keys);
+  ctx.rowKeys[row] = spec.keys;
+  spec.keys.forEach(function (k) { ctx.byUid[k] = row; });
+  (ctx.nameRows[normName_(spec.name)] = ctx.nameRows[normName_(spec.name)] || []).push(row);
+  return row;
+}
+
+// Fill empty cells of a single-job row from its estimate and dates. Never overwrites.
+// One popup line per row: "name: weighted words were empty → 2,408; estimate was empty → $960.80 (row 176)".
+function fillSingle_(ctx, row, m, est) {
+  var C = SCONFIG.COL, job = m.job, parts = [];
+  function fill(col, value, display, label) {
+    if (!isEmpty_(ctx.sheet, row, col)) return;
+    write_(ctx, row, col, value, job.jobName, label + ': (empty) → ' + display, 'fill');
+    parts.push(label + ' was empty → ' + display);
+  }
+  if (est) {
+    if (est.words != null) fill(C.WORDS, est.words, num_(est.words), 'weighted words');
+    if (est.price != null) fill(C.EST, est.price, money_(est), 'estimate');
+  }
+  if (job.createdDate) fill(C.INITIATED, day_(ctx, job.createdDate), dayText_(ctx, job.createdDate), 'job initiated');
+  if (job.dueDate)     fill(C.DEADLINE,  day_(ctx, job.dueDate),     dayText_(ctx, job.dueDate),     'deadline');
+  if (parts.length) ctx.out.filled.push(m.rowName + ': ' + parts.join('; ') + ' (row ' + row + ')');
+}
+
+// Single write path: logs, respects preview mode, formats dates.
+function write_(ctx, row, col, value, name, detail, action) {
+  ctx.log.push([action, name, 'row ' + row + ' — ' + detail]);
+  if (ctx.dryRun || !col) return;
+  var cell = ctx.sheet.getRange(row, col);
+  if (value instanceof Date) cell.setNumberFormat(SCONFIG.DATE_FORMAT);
+  cell.setValue(value);
+}
+
+/* ============================ SMARTLING API ============================ */
+
+function smartlingApi_() {
+  var props = PropertiesService.getScriptProperties();
+  var id = props.getProperty('SMARTLING_USER_ID'), secret = props.getProperty('SMARTLING_SECRET');
+  if (!id || !secret) return 'Setup needed: add SMARTLING_USER_ID and SMARTLING_SECRET in Project Settings → Script properties.';
+  var r = UrlFetchApp.fetch(SCONFIG.API + '/auth-api/v2/authenticate', {
+    method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+    payload: JSON.stringify({ userIdentifier: id, userSecret: secret }) });
+  if (r.getResponseCode() !== 200) return 'Smartling login failed (HTTP ' + r.getResponseCode() + '). Check the token in Script properties.';
+  var token = JSON.parse(r.getContentText()).response.data.accessToken;
+  var api = { lastError: '' };
+  api.get = function (path) {
+    var res = UrlFetchApp.fetch(SCONFIG.API + path, { headers: { Authorization: 'Bearer ' + token }, muteHttpExceptions: true });
+    if (res.getResponseCode() !== 200) { api.lastError = 'HTTP ' + res.getResponseCode() + ' on ' + path; return null; }
+    try { return JSON.parse(res.getContentText()).response.data; } catch (e) { api.lastError = 'bad JSON on ' + path; return null; }
+  };
+  return api;
+}
+
+// Jobs created after `cutoff`; stops at MAX_JOBS_PER_PROJECT.
+function recentJobs_(api, projectId, cutoff) {
+  var out = [], offset = 0, limit = 100;
+  while (offset < SCONFIG.MAX_JOBS_PER_PROJECT) {
+    var page = api.get('/jobs-api/v3/projects/' + projectId + '/jobs?limit=' + limit + '&offset=' + offset);
+    if (!page || !page.items || !page.items.length) break;
+    page.items.forEach(function (j) { if (new Date(j.createdDate).getTime() >= cutoff) out.push(j); });
+    if (page.items.length < limit) break;
+    offset += limit;
+  }
+  return out;
+}
+
+// Vendor weighted words per job (word-count report), used only to decide
+// whether the vendor has work in a job. One call per project.
+function vendorWordsByJob_(api, projectId, cutoff) {
+  var start = Utilities.formatDate(new Date(cutoff), 'UTC', 'yyyy-MM-dd');
+  var end = Utilities.formatDate(new Date(), 'UTC', 'yyyy-MM-dd');
+  var rep = api.get('/reports-api/v3/word-count?projectIds=' + projectId + '&startDate=' + start + '&endDate=' + end);
+  var sums = {};
+  ((rep && rep.items) || []).forEach(function (it) {
+    if (it.agencyName !== SCONFIG.VENDOR_AGENCY) return;
+    sums[it.jobUid] = (sums[it.jobUid] || 0) + (it.weightedWordCount || 0);
+  });
+  return sums;
+}
+
+// Newest COMPLETED cost estimate of a job: { words, price, priceMax, currency } or null.
+function latestEstimate_(api, projectId, jobUid) {
+  var list = api.get('/estimates-api/v2/projects/' + projectId + '/jobs/' + jobUid + '/reports/cost');
+  var done = ((list && list.items) || []).filter(function (r) { return r.reportStatus === 'COMPLETED'; })
+    .sort(function (a, b) { return a.createdDate < b.createdDate ? 1 : -1; });
+  if (!done.length) return null;
+  var rep = api.get('/estimates-api/v2/projects/' + projectId + '/reports/' + done[0].reportUid);
+  if (!rep) return null;
+  var price = (rep.priceInformation && rep.priceInformation[0]) || {};
+  return { words: rep.totalWeightedWordCount, price: price.priceMin, priceMax: price.priceMax, currency: price.currencyCode || 'USD' };
+}
+
+/* ============================ HELPERS ============================ */
+
+// "<row name> | <page>" -> "<row name>"; otherwise the whole name.
+function rowNameOf_(jobName) {
+  var s = String(jobName || ''), i = s.indexOf(SCONFIG.BUNDLE_SEPARATOR);
+  return (i > 0 ? s.slice(0, i) : s).trim();
+}
+function isBundleName_(jobName) { return String(jobName || '').indexOf(SCONFIG.BUNDLE_SEPARATOR) > 0; }
+// "<row name> | <page>" -> "<page>"; otherwise the whole name.
+function pageOf_(jobName) {
+  var s = String(jobName || ''), i = s.indexOf(SCONFIG.BUNDLE_SEPARATOR);
+  return (i > 0 ? s.slice(i + 1) : s).trim();
+}
+
+// Writes the Smartling IDs into the row's "Smartling job" cell, each one a
+// link to the job in Smartling. The cell text stays the plain IDs, which is
+// what the sync reads back.
+function writeKeys_(ctx, row, keys) {
+  if (ctx.dryRun || !ctx.uidCol) return;
+  var rt = SpreadsheetApp.newRichTextValue().setText(keys.join(', '));
+  var pos = 0;
+  keys.forEach(function (k) {
+    var url = SCONFIG.JOB_URL.replace('{project}', k.split(':')[0]).replace('{id}', k);
+    rt.setLinkUrl(pos, pos + k.length, url);
+    pos += k.length + 2;
+  });
+  ctx.sheet.getRange(row, ctx.uidCol).setRichTextValue(rt.build());
+}
+
+function uidColumn_(sheet, dryRun) {
+  var headers = sheet.getRange(1, 1, 1, Math.max(sheet.getLastColumn(), 1)).getDisplayValues()[0];
+  for (var c = 0; c < headers.length; c++) {
+    if (String(headers[c]).trim().toLowerCase() === SCONFIG.UID_HEADER.toLowerCase()) return c + 1;
+  }
+  if (dryRun) return null;
+  var col = headers.length + 1;
+  sheet.getRange(1, col).setValue(SCONFIG.UID_HEADER).setFontWeight('bold');
+  return col;
+}
+
+function isEmpty_(sheet, row, col) {
+  var v = sheet.getRange(row, col).getValue();
+  return v === '' || v === null;
+}
+
+function normName_(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z0-9#]+/g, ' ').trim();
+}
+
+function locales_(ids) {
+  return (ids || []).map(function (l) { return SMARTLING_LOCALE_MAP[l] || l; }).join(', ');
+}
+
+function dayText_(ctx, iso) { return Utilities.formatDate(new Date(iso), ctx.tz, 'yyyy-MM-dd'); }
+function day_(ctx, iso)     { return Utilities.parseDate(dayText_(ctx, iso), ctx.tz, 'yyyy-MM-dd'); }
+
+function num_(n) { return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+
+function money_(est) {
+  if (!est || est.price == null) return 'no price';
+  var s = '$' + num_(Math.floor(est.price)) + Number(est.price).toFixed(2).slice(-3);
+  if (est.priceMax != null && Math.abs(est.priceMax - est.price) >= 0.01) s += ' (up to $' + Number(est.priceMax).toFixed(2) + ')';
+  return s;
+}
+
+// Appends [time, source, action, item, detail] lines to the "Sync log" tab.
+// Shared with the Jira sync. The tab is created at the far right and kept
+// hidden (View → Hidden sheets to open it); the active tab never changes.
+function appendSyncLog_(ss, source, lines) {
+  if (!lines || !lines.length) return;
+  var active = ss.getActiveSheet();
+  var log = ss.getSheetByName(SCONFIG.LOG_SHEET);
+  if (!log) {
+    log = ss.insertSheet(SCONFIG.LOG_SHEET, ss.getNumSheets());
+    log.getRange(1, 1, 1, 5).setValues([['When', 'Source', 'Action', 'Item', 'Detail']]).setFontWeight('bold');
+    log.setFrozenRows(1);
+  }
+  var now = new Date();
+  var rows = lines.map(function (l) { return [now, source, l[0], l[1], l[2]]; });
+  log.getRange(log.getLastRow() + 1, 1, rows.length, 5).setValues(rows);
+  log.getRange(log.getLastRow() - rows.length + 1, 1, rows.length, 1).setNumberFormat('yyyy-mm-dd hh:mm');
+  if (SCONFIG.LOG_HIDDEN && !log.isSheetHidden()) log.hideSheet();
+  ss.setActiveSheet(active);
+}
+
+function report_(ctx, checked) {
+  var o = ctx.out;
+  function block(title, arr) { return arr.length ? '\n' + title + ' (' + arr.length + ')\n  • ' + arr.join('\n  • ') + '\n' : ''; }
+  var today = Utilities.formatDate(new Date(), ctx.tz, 'd MMM yyyy');
+  var head = (ctx.dryRun ? 'PREVIEW — nothing was written\n' : '') +
+    'SMARTLING sync — ' + today + '\nChecked ' + checked + ' jobs from the last ' + SCONFIG.DAYS_BACK + ' days.';
+  var body = block('PLEASE CHECK', o.check) +
+    block('NEW ROWS', o.added) +
+    block('MISSING VALUES ADDED TO EXISTING ROWS', o.filled) +
+    block('NAMES UPDATED FROM SMARTLING', o.renamed) +
+    block('EXISTING ROWS LINKED TO THEIR SMARTLING JOB', o.matched) +
+    block('SMARTLING JOBS LINKED TO THEIR BUNDLE ROW', o.bundled);
+  if (!body) body = ' Nothing to do, the sheet is up to date.';
+  else body = '\n' + body;
+  if (o.skipped.length) {
+    body += '\n' + o.skipped.length + ' Smartling job' + (o.skipped.length > 1 ? 's were' : ' was') + ' left out: ' + SCONFIG.VENDOR_NAME +
+      ' has no work in ' + (o.skipped.length > 1 ? 'them' : 'it') + ' (fully covered by translation memory, or not yet authorized). ' +
+      (o.skipped.length > 1 ? 'They are' : 'It is') + ' checked again at the next sync.';
+    if (ctx.dryRun) body += '\n  • ' + o.skipped.join('\n  • ');
+  }
+  if (o.notes.length) body += '\n' + o.notes.join('\n');
+  if (!ctx.dryRun && ctx.log.length) body += '\nFull details are in the "' + SCONFIG.LOG_SHEET + '" tab (last tab on the right).';
+  return head + body;
+}
