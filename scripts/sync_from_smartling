@@ -122,7 +122,10 @@ function syncFromSmartling(dryRun) {
   }
 
   // --- read Smartling: known jobs are handled at once, new ones grouped by row name ---
-  var cutoff = Date.now() - SCONFIG.DAYS_BACK * 86400000;
+  // Only jobs created in the last 30 days (DAYS_BACK), and never from a previous year
+  var yearStart = new Date(INVOICE_YEAR + '-01-01T00:00:00Z').getTime();
+  var cutoff = Math.max(Date.now() - SCONFIG.DAYS_BACK * 86400000, yearStart);
+  var projects = api.get('/accounts-api/v2/accounts/' + SMARTLING_ACCOUNT_UID + '/projects');
   var projects = api.get('/accounts-api/v2/accounts/' + SMARTLING_ACCOUNT_UID + '/projects');
   if (!projects) return 'Could not read the list of Smartling projects (' + api.lastError + ').';
   var checked = 0, groups = {};
