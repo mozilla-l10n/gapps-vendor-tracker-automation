@@ -44,7 +44,8 @@ var CONFIG = {
   DATE_FORMAT: 'yyyy-mm-dd',            // how date cells are displayed
   HTP_COMPONENT: /^Legal/i,             // components matching this = HTP vendor
   NEW_STATUS: 'Pending',                // must be a value from the Status dropdown
-  AUTONOTE: 'Auto-created from Jira — fill word count and estimate'
+  AUTONOTE: 'Auto-created from Jira — fill word count and estimate',
+  VENDOR_NAME: 'Mother Tongue'          // value for the Vendor column on new rows
 };
 
 function onOpen() {
@@ -181,6 +182,7 @@ function syncFromJira() {
       '=HYPERLINK("' + JIRA_BASE + '/browse/' + key + '","' + key + '")');
     sheet.getRange(row, CONFIG.COL.NOTE).setValue(CONFIG.AUTONOTE);
     if (pm) sheet.getRange(row, CONFIG.COL.PM).setValue(pm);
+    sheet.getRange(row, CONFIG.COL.VENDOR).setValue(CONFIG.VENDOR_NAME);
     added.push(key + ' — ' + name);
     existing[key] = row;
   });
