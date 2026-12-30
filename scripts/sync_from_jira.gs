@@ -97,6 +97,7 @@ function syncFromJira() {
 
   // --- 3. Fetch tickets from Jira (all open + created in last 30d) ---
   var jql = 'project = ' + JIRA_PROJECT +
+            ' AND created >= "' + INVOICE_YEAR + '-01-01"' +
             ' AND (statusCategory != Done OR created >= -30d) ORDER BY created ASC';
   var url = JIRA_BASE + '/rest/api/3/search/jql?jql=' + encodeURIComponent(jql) +
             '&maxResults=50&fields=summary,created,duedate,assignee,status,components,' +
