@@ -38,7 +38,7 @@ var CONFIG = {
     STATUS: 11,     // K Status
     JIRA: 13,       // M Jira Issue
     NOTE: 14,       // N NOTE
-    PM: 15          // O Mozilla PM
+    PM: 15,         // O Mozilla PM
     VENDOR: 18      // R Vendor
   },
   DATE_FORMAT: 'yyyy-mm-dd',            // how date cells are displayed
