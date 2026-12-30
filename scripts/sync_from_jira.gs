@@ -5,16 +5,18 @@
  *   AllJobs tab. Creates rows for new Mother Tongue tickets (name,
  *   CC, locales, dates as YYYY-MM-DD, status "Pending", Jira link, PM).
  *   For tickets already tracked, updates the Jira-owned fields when the
- *   ticket changed: deadline, target locales, Mozilla PM, CC.
+ *   ticket changed: job name, deadline, target locales, Mozilla PM, CC.
  *   Every change is listed in the end-of-run popup as old → new;
  *   nothing changes silently. Never touches sheet-owned fields:
- *   status, word count, estimate, invoiced, notes. Job names are
- *   flagged when they differ, never auto-changed.
+ *   status, word count, estimate, invoiced, notes. Rows without a
+ *   ticket (CMS jobs, "automation") belong to the Smartling sync.
  *   Skips HTP-vendor tickets ("Legal…" components — they belong in
  *   the master's HTP Requests tab) and tickets closed without work.
  *
- * Also defines the "L10n Tools" menu for both scripts in this
- * project (this file + reconcile_invoices).
+ * Also defines the "L10n Tools" menu for all scripts in this project
+ * (this file + sync_from_smartling + reconcile_invoices). "Sync now"
+ * runs this sync and then the Smartling sync, with one popup; changes
+ * are also appended to the "Sync log" tab.
  *
  * Deployment values (Jira URL, project key, field IDs) live in
  * config.gs — see config.dist.gs and the README for setup.
@@ -36,36 +38,44 @@ var CONFIG = {
     STATUS: 11,     // K Status
     JIRA: 13,       // M Jira Issue
     NOTE: 14,       // N NOTE
-    PM: 15          // O Mozilla PM
+    PM: 15,         // O Mozilla PM
+    VENDOR: 18      // R Vendor
   },
   DATE_FORMAT: 'yyyy-mm-dd',            // how date cells are displayed
   HTP_COMPONENT: /^Legal/i,             // components matching this = HTP vendor
   NEW_STATUS: 'Pending',                // must be a value from the Status dropdown
-  AUTONOTE: 'Auto-created from Jira — fill word count and estimate'
+  AUTONOTE: 'Auto-created from Jira — fill word count and estimate',
+  VENDOR_NAME: 'Mother Tongue'          // value for the Vendor column on new rows
 };
 
 function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('L10n Tools')
-    .addItem('Sync from Jira', 'syncFromJira')
+    .addItem('Sync now (Jira + Smartling)', 'syncAll')
+    .addItem('Preview sync (no changes)', 'previewSmartling')
     .addSeparator()
     .addItem('Reconcile invoices…', 'reconcileInvoices')
     .addItem('Apply reconciliation', 'applyReconciliation')
     .addToUi();
 }
 
+// Returns the run summary as text; syncAll() shows it in the popup.
 function syncFromJira() {
-  var ui = SpreadsheetApp.getUi();
   var props = PropertiesService.getScriptProperties();
   var email = props.getProperty('JIRA_EMAIL');
   var token = props.getProperty('JIRA_TOKEN');
-  if (!email || !token) {
-    ui.alert('Setup needed', 'Add JIRA_EMAIL and JIRA_TOKEN in Project Settings → Script properties.', ui.ButtonSet.OK);
-    return;
-  }
+  if (!email || !token) return 'Setup needed: add JIRA_EMAIL and JIRA_TOKEN in Project Settings → Script properties.';
 
   var sheet = SpreadsheetApp.getActive().getSheetByName(CONFIG.SHEET_NAME);
-  if (!sheet) { ui.alert('Sheet "' + CONFIG.SHEET_NAME + '" not found.'); return; }
+  if (!sheet) return 'Sheet "' + CONFIG.SHEET_NAME + '" not found.';
+  // a dead or mistyped token makes Jira answer searches as an anonymous user
+  // (HTTP 200, no issues), so check who we are first and fail loudly instead
+  var who = UrlFetchApp.fetch(JIRA_BASE + '/rest/api/3/myself', {
+    headers: { Authorization: 'Basic ' + Utilities.base64Encode(email + ':' + token) }, muteHttpExceptions: true });
+  if (who.getResponseCode() !== 200) {
+    return 'Jira rejected the login (HTTP ' + who.getResponseCode() + '). Check JIRA_EMAIL and JIRA_TOKEN in ' +
+           'Project Settings → Script properties; if the token has expired, create a new one at id.atlassian.com → Security → API tokens.';
+  }
   var tz = SpreadsheetApp.getActive().getSpreadsheetTimeZone();
   var ticketRe = new RegExp(JIRA_PROJECT + '-\\d+', 'g');
 
@@ -87,6 +97,7 @@ function syncFromJira() {
 
   // --- 3. Fetch tickets from Jira (all open + created in last 30d) ---
   var jql = 'project = ' + JIRA_PROJECT +
+            ' AND created >= "' + INVOICE_YEAR + '-01-01"' +
             ' AND (statusCategory != Done OR created >= -30d) ORDER BY created ASC';
   var url = JIRA_BASE + '/rest/api/3/search/jql?jql=' + encodeURIComponent(jql) +
             '&maxResults=50&fields=summary,created,duedate,assignee,status,components,' +
@@ -96,8 +107,7 @@ function syncFromJira() {
     muteHttpExceptions: true
   });
   if (resp.getResponseCode() !== 200) {
-    ui.alert('Jira error ' + resp.getResponseCode(), resp.getContentText().slice(0, 300), ui.ButtonSet.OK);
-    return;
+    return 'Jira error ' + resp.getResponseCode() + ': ' + resp.getContentText().slice(0, 300);
   }
   var parsed = JSON.parse(resp.getContentText());
   var issues = parsed.issues || [];
@@ -105,7 +115,7 @@ function syncFromJira() {
   var truncated = !!parsed.nextPageToken;
 
   // --- 4. Diff: append new rows, update tracked rows from Jira ---
-  var added = [], skipped = [], updated = [], nameFlags = [], alreadyTracked = 0;
+  var added = [], skipped = [], updated = [], alreadyTracked = 0;
 
   // helper: set a cell if the Jira value differs; record the change
   function updateCell_(row, col, key, label, newVal, displayNew, forceText) {
@@ -142,14 +152,8 @@ function syncFromJira() {
       if (due) updateCell_(r, CONFIG.COL.DEADLINE, key, 'deadline', due, dueDisp);
       updateCell_(r, CONFIG.COL.PM,       key, 'PM',       pm,      pm);
       updateCell_(r, CONFIG.COL.CC,       key, 'CC',       cc,      cc, true);
-      // name: flag only, and only for rows the sync created (auto-note present)
-      if (jiraName) {
-        var note = String(sheet.getRange(r, CONFIG.COL.NOTE).getDisplayValue());
-        var curName = String(sheet.getRange(r, CONFIG.COL.NAME).getDisplayValue()).trim();
-        if (note.indexOf('Auto-created from Jira') >= 0 && curName !== jiraName) {
-          nameFlags.push(key + ' — ticket name is "' + jiraName + '", sheet says "' + curName + '" (not changed)');
-        }
-      }
+      // name: rows with a ticket follow the ticket's Name field
+      if (jiraName) updateCell_(r, CONFIG.COL.NAME, key, 'name', jiraName, jiraName);
       return;
     }
 
@@ -179,6 +183,7 @@ function syncFromJira() {
       '=HYPERLINK("' + JIRA_BASE + '/browse/' + key + '","' + key + '")');
     sheet.getRange(row, CONFIG.COL.NOTE).setValue(CONFIG.AUTONOTE);
     if (pm) sheet.getRange(row, CONFIG.COL.PM).setValue(pm);
+    sheet.getRange(row, CONFIG.COL.VENDOR).setValue(CONFIG.VENDOR_NAME);
     added.push(key + ' — ' + name);
     existing[key] = row;
   });
@@ -190,7 +195,11 @@ function syncFromJira() {
             'Added: ' + (added.length ? '\n  • ' + added.join('\n  • ') : 'none') + '\n' +
             'Already tracked: ' + alreadyTracked + '\n' +
             (updated.length ? 'Updated from Jira:\n  • ' + updated.join('\n  • ') + '\n' : '') +
-            (nameFlags.length ? 'Name differences (review, not changed):\n  • ' + nameFlags.join('\n  • ') + '\n' : '') +
             (skipped.length ? 'Skipped:\n  • ' + skipped.join('\n  • ') : '');
-  ui.alert('Sync from Jira', msg, ui.ButtonSet.OK);
+  if (added.length || updated.length) {
+    appendSyncLog_(SpreadsheetApp.getActive(), 'jira',
+      added.map(function (a) { return ['add', a.split(' — ')[0], 'new row: ' + a]; })
+        .concat(updated.map(function (u) { return ['update', u.split(' — ')[0], u]; })));
+  }
+  return msg;
 }

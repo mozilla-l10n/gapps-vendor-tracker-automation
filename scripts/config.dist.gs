@@ -2,9 +2,9 @@
 // and fill in the values for your deployment. Apps Script shares one global
 // scope across all .gs files, so these constants are visible everywhere.
 //
-// Secrets do NOT go here. The Jira email and API token live in the Apps
-// Script project under Project Settings > Script properties, as JIRA_EMAIL
-// and JIRA_TOKEN. Never put them in a file.
+// Secrets do NOT go here. Credentials live in the Apps Script project under
+// Project Settings > Script properties: JIRA_EMAIL and JIRA_TOKEN for Jira,
+// SMARTLING_USER_ID and SMARTLING_SECRET for Smartling. Never put them in a file.
 
 // Jira Cloud base URL, e.g. https://<site>.atlassian.net (no trailing slash).
 const JIRA_BASE = '';
@@ -32,3 +32,18 @@ const INVOICE_YEAR = '';
 // Jira assignee first name -> name used in the tracker's Mozilla PM column,
 // e.g. { 'Firstname': 'Nickname' }. Leave {} to always use the Jira name.
 const PM_ALIAS = {};
+
+// --- Smartling ---
+// Account UID, shown on Account Settings → API in Smartling.
+const SMARTLING_ACCOUNT_UID = '';
+
+// Projects whose jobs have no Jira ticket: the sync creates rows for them.
+// Every other project is read too, but only to fill rows the Jira sync made.
+// contentType / cc / tone / rate / pm are the defaults written on new rows;
+// leave any of them out to keep that cell empty.
+const SMARTLING_CMS_PROJECTS = {
+  // '<projectId>': { contentType: 'firefox.com CMS', cc: '25000', tone: 'de: informal', rate: 'Transcreation' }
+};
+
+// Smartling locale id -> tracker spelling, e.g. 'de-DE': 'de'. Unlisted ids are kept as is.
+const SMARTLING_LOCALE_MAP = {};
