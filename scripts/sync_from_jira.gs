@@ -39,6 +39,7 @@ var CONFIG = {
     JIRA: 13,       // M Jira Issue
     NOTE: 14,       // N NOTE
     PM: 15          // O Mozilla PM
+    VENDOR: 18      // R Vendor
   },
   DATE_FORMAT: 'yyyy-mm-dd',            // how date cells are displayed
   HTP_COMPONENT: /^Legal/i,             // components matching this = HTP vendor
